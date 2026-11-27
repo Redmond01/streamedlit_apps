@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import io
 import json
 from typing import Any
@@ -7,11 +8,14 @@ import zipfile
 import openpyxl
 import streamlit as st
 
-from core.pos_recon.cashbook_extractor import (
-    extract_cashbook_loop,
-    extract_multiple_cashbook_loops,
-    find_cashbook_blocks,
-)
+import core.pos_recon.cashbook_extractor as _cb_ext_mod
+
+if not hasattr(_cb_ext_mod, "extract_multiple_cashbook_loops"):
+    _cb_ext_mod = importlib.reload(_cb_ext_mod)
+
+extract_cashbook_loop = _cb_ext_mod.extract_cashbook_loop
+extract_multiple_cashbook_loops = _cb_ext_mod.extract_multiple_cashbook_loops
+find_cashbook_blocks = _cb_ext_mod.find_cashbook_blocks
 from core.memory import get_memory_usage_mb
 from utils.audit_viewer import render_audit_table
 from utils.ui_components import (

@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 from datetime import datetime, date
+import importlib
 import re
 from typing import Any
 import openpyxl
 import streamlit as st
 
-from core.pos_recon.eod_extractor import write_eod_to_workbook, write_multiple_eod_to_workbook
+import core.pos_recon.eod_extractor as _eod_ext_mod
+
+if not hasattr(_eod_ext_mod, "write_multiple_eod_to_workbook"):
+    _eod_ext_mod = importlib.reload(_eod_ext_mod)
+
+write_eod_to_workbook = _eod_ext_mod.write_eod_to_workbook
+write_multiple_eod_to_workbook = _eod_ext_mod.write_multiple_eod_to_workbook
 from core.pos_recon.common import find_report_blocks
 from core.memory import get_memory_usage_mb
 from utils.audit_viewer import render_audit_table
