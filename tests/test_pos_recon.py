@@ -411,6 +411,172 @@ def test_multi_bank_loader_synthetic():
         cleanup_files(wb_path)
 
 
+def test_multi_cashbook_extractor_synthetic():
+    import tempfile
+    import openpyxl
+    from core.pos_recon.cashbook_extractor import extract_multiple_cashbook_loops
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+
+    # Block 1 headers
+    ws.cell(1, 2, "2026-10-08")
+    ws.cell(4, 1, "TERMINAL SERIALS")
+    ws.cell(4, 2, "CASHBOOK EOD")
+    ws.cell(4, 3, "BANK STATEMENT")
+
+    # Block 2 headers
+    ws.cell(1, 9, "2026-10-09")
+    ws.cell(4, 8, "TERMINAL SERIALS")
+    ws.cell(4, 9, "CASHBOOK EOD")
+    ws.cell(4, 10, "BANK STATEMENT")
+
+    # Block 1 rows
+    ws.cell(5, 1, "SGR 12")
+    ws.cell(5, 2, 15000)
+    ws.cell(6, 1, "OBX 25")
+    ws.cell(6, 2, 32000)
+    ws.cell(7, 1, "TA 1")
+    ws.cell(7, 2, 0)  # zero amount should be skipped
+
+    # Block 2 rows
+    ws.cell(5, 8, "SGR 15")
+    ws.cell(5, 9, 18000)
+    ws.cell(6, 8, "AGS 4")
+    ws.cell(6, 9, 22000)
+    ws.cell(7, 8, "TA 3")
+    ws.cell(7, 9, 9500)
+
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+        wb.save(tmp.name)
+        wb_path = Path(tmp.name)
+
+    try:
+        items = [
+            {"block_number": 1, "date": "2026-10-08", "target_day": None},
+            {"block_number": 2, "date": "2026-10-09", "target_day": 9},
+        ]
+        res = extract_multiple_cashbook_loops(
+            workbook_input=wb_path,
+            items=items,
+            min_number=2,
+            include_audit=True,
+        )
+        assert res["totalBlocks"] == 2
+        assert res["totalTerminals"] == 5
+
+        b1 = res["items"][0]
+        assert b1["blockNumber"] == 1
+        assert b1["date"] == "2026-10-08"
+        assert b1["targetDay"] == 8
+        assert b1["result"]["groups"]["SGR"] == [12]
+        assert b1["result"]["groups"]["OBX"] == [25]
+        assert b1["result"]["groups"]["TA"] == []
+
+        b2 = res["items"][1]
+        assert b2["blockNumber"] == 2
+        assert b2["date"] == "2026-10-09"
+        assert b2["targetDay"] == 9
+        assert b2["result"]["groups"]["SGR"] == [15]
+        assert b2["result"]["groups"]["AGS"] == [4]
+        assert b2["result"]["groups"]["TA"] == [3]
+    finally:
+        cleanup_files(wb_path)
+
+
+def test_multi_eod_sync_synthetic():
+    import tempfile
+    import openpyxl
+    from core.pos_recon.eod_extractor import write_multiple_eod_to_workbook
+
+    # 1. Build multi-sheet EOD source workbook
+    src_wb = openpyxl.Workbook()
+    ws1 = src_wb.active
+    ws1.title = "Daily_POS_2026_10_08"
+    headers = ["Timestamp", "Submission ID", "Station", "Report Date", "Full POS ID", "Amount", "Entry Mode"]
+    ws1.append(headers)
+    ws1.append(["2026-10-09 08:30:00", "SUB-D8-1", "Station A", "2026-10-08", "SGR 12", 15000, "DEFAULT"])
+    ws1.append(["2026-10-09 09:00:00", "SUB-D8-2", "Station B", "2026-10-08", "AGS 10", 40000, "DEFAULT"])
+    # Also a CURRENT entry on Day 8 that becomes a fill-in for Day 9
+    ws1.append(["2026-10-08 16:00:00", "SUB-C8-1", "Station C", "2026-10-09", "OBX 20", 28000, "CURRENT"])
+
+    ws2 = src_wb.create_sheet("Daily_POS_2026_10_09")
+    ws2.append(headers)
+    ws2.append(["2026-10-10 08:45:00", "SUB-D9-1", "Station A", "2026-10-09", "SGR 12", 19500, "DEFAULT"])
+
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f_src:
+        src_wb.save(f_src.name)
+        src_path = Path(f_src.name)
+
+    # 2. Build multi-block Target Reconciliation Workbook
+    tgt_wb = openpyxl.Workbook()
+    tws = tgt_wb.active
+    tws.title = "Reconciliation"
+
+    # Block 1 (Cols 1..4)
+    tws.cell(1, 3, "2026-10-08")
+    tws.cell(4, 1, "TERMINAL SERIALS")
+    tws.cell(4, 2, "CASHBOOK EOD")
+    tws.cell(4, 3, "BANK STATEMENT")
+    tws.cell(4, 4, "DIFFERENCE")
+    tws.cell(5, 1, "SGR 10")
+    tws.cell(6, 1, "SGR 12")
+    tws.cell(7, 1, "OBX 20")
+    tws.cell(8, 1, "TOTAL")
+
+    # Block 2 (Cols 8..11)
+    tws.cell(1, 10, "2026-10-09")
+    tws.cell(4, 8, "TERMINAL SERIALS")
+    tws.cell(4, 9, "CASHBOOK EOD")
+    tws.cell(4, 10, "BANK STATEMENT")
+    tws.cell(4, 11, "DIFFERENCE")
+    tws.cell(5, 8, "SGR 10")
+    tws.cell(6, 8, "SGR 12")
+    tws.cell(7, 8, "OBX 20")
+    tws.cell(8, 8, "TOTAL")
+
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f_tgt:
+        tgt_wb.save(f_tgt.name)
+        tgt_path = Path(f_tgt.name)
+
+    try:
+        items = [
+            {"date_str": "2026-10-08", "block_number": 1},
+            {"date_str": "2026-10-09", "block_number": 2},
+        ]
+        out_path, stats = write_multiple_eod_to_workbook(
+            source_input=src_path,
+            target_workbook_input=tgt_path,
+            items=items,
+            use_latest_duplicate=True,
+            remap_ags10=True,
+        )
+        assert out_path.exists()
+        assert stats["totalDays"] == 2
+        assert stats["totalMappedRows"] == 4  # Block 1: SGR 10 (remapped from AGS 10) + SGR 12; Block 2: SGR 12 + OBX 20 (fill-in)
+        assert stats["totalCurrentFillinCount"] == 1
+
+        check_wb = openpyxl.load_workbook(out_path)
+        check_ws = check_wb["Reconciliation"]
+        # Block 1 CASHBOOK (Col 2)
+        assert check_ws.cell(5, 2).value == 40000.0  # SGR 10 (from AGS 10)
+        assert check_ws.cell(6, 2).value == 15000.0  # SGR 12
+        assert check_ws.cell(7, 2).value is None     # OBX 20 not on Day 8
+
+        # Block 2 CASHBOOK (Col 9)
+        assert check_ws.cell(5, 9).value is None     # SGR 10 not on Day 9
+        assert check_ws.cell(6, 9).value == 19500.0  # SGR 12
+        assert check_ws.cell(7, 9).value == 28000.0  # OBX 20 (adopted from Day 8 CURRENT fill-in)
+
+        assert "EOD Extract Audit" in check_wb.sheetnames
+        check_wb.close()
+        cleanup_files(out_path)
+    finally:
+        cleanup_files(src_path, tgt_path)
+
+
+
 
 
 

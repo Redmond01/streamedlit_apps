@@ -539,6 +539,69 @@ def extract_eod_source(
         wb.close()
 
 
+def _apply_eod_to_block(
+    ws: Any,
+    block: dict[str, Any],
+    date_str: str,
+    extracted: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Writes extracted EOD POS amounts into a single CASHBOOK report block and updates formulas."""
+    total_row = find_total_row(ws, block["terminal_col"])
+    data_end_row = total_row - 1
+    unmatched = set(extracted["amountByPos"])
+    mapped_rows = []
+
+    try:
+        date_cell = get_writable_cell(ws, 1, block["bank_col"])
+        try:
+            date_cell.value = datetime.fromisoformat(date_str)
+            date_cell.number_format = "yyyy-mm-dd"
+        except Exception:
+            date_cell.value = date_str
+    except Exception as exc:
+        logger.warning("Could not update cosmetic date in row 1 for block: %s", exc)
+
+    for row in range(5, data_end_row + 1):
+        cb_cell = get_writable_cell(ws, row, block["cashbook_col"])
+        bk_cell = get_writable_cell(ws, row, block["bank_col"])
+        df_cell = get_writable_cell(ws, row, block["difference_col"])
+
+        cb_cell.value = None
+        bk_cell.value = None
+        df_cell.value = (
+            f"=SUM({cb_cell.coordinate}-"
+            f"{bk_cell.coordinate})"
+        )
+
+        pos = normalize_pos(ws.cell(row, block["terminal_col"]).value)
+        if not pos or pos not in extracted["amountByPos"]:
+            continue
+
+        amount = extracted["amountByPos"][pos]
+        cb_cell.value = amount
+        cb_cell.number_format = "#,##0.00"
+        mapped_rows.append({
+            "row": row,
+            "workbookPos": ws.cell(row, block["terminal_col"]).value,
+            "pos": pos,
+            "amount": amount,
+        })
+        unmatched.discard(pos)
+
+    tot_cb = get_writable_cell(ws, total_row, block["cashbook_col"])
+    tot_bk = get_writable_cell(ws, total_row, block["bank_col"])
+    tot_df = get_writable_cell(ws, total_row, block["difference_col"])
+
+    tot_cb.value = f"=SUM({ws.cell(5, block['cashbook_col']).coordinate}:{ws.cell(data_end_row, block['cashbook_col']).coordinate})"
+    tot_bk.value = f"=SUM({ws.cell(5, block['bank_col']).coordinate}:{ws.cell(data_end_row, block['bank_col']).coordinate})"
+    tot_df.value = (
+        f"=SUM({tot_cb.coordinate}-"
+        f"{tot_bk.coordinate})"
+    )
+
+    return mapped_rows, sorted(unmatched)
+
+
 def write_eod_to_workbook(
     source_input: Any,
     target_workbook_input: Any,
@@ -580,59 +643,7 @@ def write_eod_to_workbook(
             raise ValueError("No BANK STATEMENT report blocks found in target workbook.")
 
         block = choose_block(blocks, date=date_str, block_number=block_number)
-
-        total_row = find_total_row(ws, block["terminal_col"])
-        data_end_row = total_row - 1
-        unmatched = set(extracted["amountByPos"])
-        mapped_rows = []
-
-        try:
-            date_cell = get_writable_cell(ws, 1, block["bank_col"])
-            try:
-                date_cell.value = datetime.fromisoformat(date_str)
-                date_cell.number_format = "yyyy-mm-dd"
-            except Exception:
-                date_cell.value = date_str
-        except Exception as exc:
-            logger.warning("Could not update cosmetic date in row 1 for block: %s", exc)
-
-        for row in range(5, data_end_row + 1):
-            cb_cell = get_writable_cell(ws, row, block["cashbook_col"])
-            bk_cell = get_writable_cell(ws, row, block["bank_col"])
-            df_cell = get_writable_cell(ws, row, block["difference_col"])
-
-            cb_cell.value = None
-            bk_cell.value = None
-            df_cell.value = (
-                f"=SUM({cb_cell.coordinate}-"
-                f"{bk_cell.coordinate})"
-            )
-
-            pos = normalize_pos(ws.cell(row, block["terminal_col"]).value)
-            if not pos or pos not in extracted["amountByPos"]:
-                continue
-
-            amount = extracted["amountByPos"][pos]
-            cb_cell.value = amount
-            cb_cell.number_format = "#,##0.00"
-            mapped_rows.append({
-                "row": row,
-                "workbookPos": ws.cell(row, block["terminal_col"]).value,
-                "pos": pos,
-                "amount": amount,
-            })
-            unmatched.discard(pos)
-
-        tot_cb = get_writable_cell(ws, total_row, block["cashbook_col"])
-        tot_bk = get_writable_cell(ws, total_row, block["bank_col"])
-        tot_df = get_writable_cell(ws, total_row, block["difference_col"])
-
-        tot_cb.value = f"=SUM({ws.cell(5, block['cashbook_col']).coordinate}:{ws.cell(data_end_row, block['cashbook_col']).coordinate})"
-        tot_bk.value = f"=SUM({ws.cell(5, block['bank_col']).coordinate}:{ws.cell(data_end_row, block['bank_col']).coordinate})"
-        tot_df.value = (
-            f"=SUM({tot_cb.coordinate}-"
-            f"{tot_bk.coordinate})"
-        )
+        mapped_rows, unmatched_list = _apply_eod_to_block(ws, block, date_str, extracted)
 
         _write_audit_sheet(
             target_wb,
@@ -641,7 +652,7 @@ def write_eod_to_workbook(
             date_str=date_str,
             extracted=extracted,
             mapped_rows=mapped_rows,
-            unmatched=sorted(unmatched),
+            unmatched=unmatched_list,
         )
 
         with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx", prefix=f"EOD_SYNC_{date_str.replace('-', '')}_") as out_tmp:
@@ -657,7 +668,7 @@ def write_eod_to_workbook(
             "skippedInvalidAmount": len(extracted["skippedInvalidAmount"]),
             "uniqueTerminals": len(extracted["amountByPos"]),
             "mappedRows": len(mapped_rows),
-            "unmatchedSourceTerminals": sorted(unmatched),
+            "unmatchedSourceTerminals": unmatched_list,
             "duplicateTerminals": extracted.get("duplicateTerminals", []),
             "useLatestDuplicate": use_latest_duplicate,
             "sumDuplicates": not use_latest_duplicate,
@@ -671,6 +682,148 @@ def write_eod_to_workbook(
             "fillinTerminals": extracted.get("fillinTerminals", []),
         }
         return output_path, result_stats
+
+    finally:
+        if target_wb:
+            try:
+                target_wb.close()
+            except Exception:
+                pass
+        cleanup_files(src_tmp, tgt_tmp)
+        force_gc()
+
+
+def write_multiple_eod_to_workbook(
+    source_input: Any,
+    target_workbook_input: Any,
+    items: list[dict[str, Any]],
+    use_latest_duplicate: bool = True,
+    remap_ags10: bool = True,
+) -> tuple[Path, dict[str, Any]]:
+    """Syncs multiple report dates from Moniepoint EOD source into multiple target CASHBOOK blocks in one pass.
+
+    Args:
+        source_input: Moniepoint EOD Source Workbook (file-like or Path).
+        target_workbook_input: Target Reconciliation Workbook (file-like or Path).
+        items: List of dicts, each with:
+            - 'date_str': Report date in YYYY-MM-DD format
+            - 'block_number': optional 1-based target report block number
+            - 'source_sheet': optional source sheet name override
+        use_latest_duplicate: Whether to resolve intra-day/cross-day duplicates by latest/DEFAULT.
+        remap_ags10: Whether to map AGS 10 to SGR 10.
+
+    Returns:
+        tuple[Path, dict[str, Any]]: Output workbook path and aggregated multi-day statistics.
+    """
+    if not items:
+        raise ValueError("At least one target report date/block must be provided for multi-day EOD sync.")
+
+    src_tmp = spool_uploaded_file(source_input, prefix="eod_src_multi_")
+    tgt_tmp = spool_uploaded_file(target_workbook_input, prefix="recon_tgt_multi_")
+
+    target_wb = None
+    output_path: Path | None = None
+
+    try:
+        target_wb = openpyxl.load_workbook(tgt_tmp)
+        ws = target_wb.active
+        blocks = find_report_blocks(ws)
+        if not blocks:
+            raise ValueError("No BANK STATEMENT report blocks found in target workbook.")
+
+        item_results: list[dict[str, Any]] = []
+        audit_payloads: list[dict[str, Any]] = []
+
+        for idx, item in enumerate(items, 1):
+            date_str = str(item.get("date_str") or item.get("date") or "").strip()
+            if not date_str:
+                raise ValueError(f"Report Date is required for item #{idx}.")
+            source_sheet = (item.get("source_sheet") or "").strip() or None
+            block_number = item.get("block_number")
+
+            extracted = extract_eod_source(
+                src_tmp,
+                date_str,
+                source_sheet=source_sheet,
+                use_latest_duplicate=use_latest_duplicate,
+                remap_ags10=remap_ags10,
+            )
+
+            block = choose_block(blocks, date=date_str, block_number=block_number)
+            block_idx = blocks.index(block) + 1
+            mapped_rows, unmatched_list = _apply_eod_to_block(ws, block, date_str, extracted)
+
+            item_stat = {
+                "index": idx,
+                "date": date_str,
+                "blockNumber": block_idx,
+                "sourceSheet": extracted["sourceSheet"],
+                "sourceRows": extracted["sourceRows"],
+                "keptRows": len(extracted["keptRows"]),
+                "skippedWrongDate": extracted["skippedWrongDate"],
+                "skippedInvalidTerminal": len(extracted["skippedInvalidTerminal"]),
+                "skippedInvalidAmount": len(extracted["skippedInvalidAmount"]),
+                "uniqueTerminals": len(extracted["amountByPos"]),
+                "mappedRows": len(mapped_rows),
+                "unmatchedSourceTerminals": unmatched_list,
+                "duplicateTerminals": extracted.get("duplicateTerminals", []),
+                "useLatestDuplicate": use_latest_duplicate,
+                "sumDuplicates": not use_latest_duplicate,
+                "remapAgs10": extracted.get("remapAgs10", remap_ags10),
+                "entryModeEnabled": extracted.get("entryModeEnabled", False),
+                "prevSourceSheet": extracted.get("prevSourceSheet"),
+                "defaultCount": extracted.get("defaultCount", 0),
+                "currentFillinCount": extracted.get("currentFillinCount", 0),
+                "crossDayDuplicatesCount": extracted.get("crossDayDuplicatesCount", 0),
+                "crossDayDuplicates": extracted.get("crossDayDuplicates", []),
+                "fillinTerminals": extracted.get("fillinTerminals", []),
+            }
+            item_results.append(item_stat)
+            audit_payloads.append({
+                "index": idx,
+                "date_str": date_str,
+                "block_number": block_idx,
+                "extracted": extracted,
+                "mapped_rows": mapped_rows,
+                "unmatched": unmatched_list,
+            })
+
+        if len(audit_payloads) == 1:
+            p = audit_payloads[0]
+            _write_audit_sheet(
+                target_wb,
+                source_filename=getattr(source_input, "name", "EOD_Source.xlsx"),
+                target_filename=getattr(target_workbook_input, "name", "Reconciliation.xlsx"),
+                date_str=p["date_str"],
+                extracted=p["extracted"],
+                mapped_rows=p["mapped_rows"],
+                unmatched=p["unmatched"],
+            )
+        else:
+            _write_multi_audit_sheet(
+                target_wb,
+                source_filename=getattr(source_input, "name", "EOD_Source.xlsx"),
+                target_filename=getattr(target_workbook_input, "name", "Reconciliation.xlsx"),
+                audit_payloads=audit_payloads,
+            )
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx", prefix="EOD_SYNC_MULTI_") as out_tmp:
+            output_path = Path(out_tmp.name)
+        target_wb.save(output_path)
+
+        combined_stats = {
+            "totalDays": len(item_results),
+            "totalSourceRows": sum(r["sourceRows"] for r in item_results),
+            "totalKeptRows": sum(r["keptRows"] for r in item_results),
+            "totalMappedRows": sum(r["mappedRows"] for r in item_results),
+            "totalDefaultCount": sum(r["defaultCount"] for r in item_results),
+            "totalCurrentFillinCount": sum(r["currentFillinCount"] for r in item_results),
+            "totalCrossDayDuplicatesCount": sum(r["crossDayDuplicatesCount"] for r in item_results),
+            "totalDuplicatesCount": sum(len(r["duplicateTerminals"]) for r in item_results),
+            "totalUnmatchedCount": sum(len(r["unmatchedSourceTerminals"]) for r in item_results),
+            "items": item_results,
+        }
+        return output_path, combined_stats
 
     finally:
         if target_wb:
@@ -870,6 +1023,126 @@ def _write_audit_sheet(
         cell.font = header_font
         cell.fill = PatternFill(fill_type="solid", fgColor="1F4E78")
     for cell in ws[10]:
+        cell.font = header_font
+        cell.fill = PatternFill(fill_type="solid", fgColor="5B9BD5")
+
+    for col in ws.columns:
+        max_length = max(len(str(cell.value or "")) for cell in col)
+        ws.column_dimensions[col[0].column_letter].width = min(max(max_length + 2, 12), 45)
+
+
+def _write_multi_audit_sheet(
+    wb: Any,
+    source_filename: str,
+    target_filename: str,
+    audit_payloads: list[dict[str, Any]],
+) -> None:
+    """Writes a consolidated 'EOD Extract Audit' sheet for multi-day synchronization."""
+    audit_sheet_name = "EOD Extract Audit"
+    if audit_sheet_name in wb.sheetnames:
+        del wb[audit_sheet_name]
+    ws = wb.create_sheet(audit_sheet_name)
+
+    rows: list[list[Any]] = [
+        ["Multi-Day EOD Reconciliation Summary", ""],
+        ["Source Workbook", source_filename],
+        ["Target Workbook", target_filename],
+        ["Total Reports / Days Synced", len(audit_payloads)],
+        ["Total Mapped POS Records", sum(len(p["mapped_rows"]) for p in audit_payloads)],
+        [],
+        [
+            "Report #",
+            "Target Date",
+            "Target Block #",
+            "Source Sheet",
+            "Prior Sheet (CURRENT)",
+            "Entry Mode",
+            "Mapped into Cashbook",
+            "DEFAULT / Kept",
+            "Prior Fill-ins",
+            "Duplicates Resolved",
+            "Unmatched Source POS",
+        ],
+    ]
+
+    for p in audit_payloads:
+        ext = p["extracted"]
+        entry_mode = ext.get("entryModeEnabled", False)
+        rows.append([
+            p["index"],
+            p["date_str"],
+            p["block_number"],
+            ext.get("sourceSheet", ""),
+            ext.get("prevSourceSheet") or "-",
+            "Entry Mode (DEFAULT + CURRENT)" if entry_mode else "Legacy",
+            len(p["mapped_rows"]),
+            ext.get("defaultCount", len(ext.get("keptRows", []))),
+            ext.get("currentFillinCount", 0),
+            ext.get("crossDayDuplicatesCount", len(ext.get("duplicateTerminals", []))),
+            len(p["unmatched"]),
+        ])
+
+    rows.append([])
+
+    for p in audit_payloads:
+        ext = p["extracted"]
+        date_str = p["date_str"]
+        blk_num = p["block_number"]
+        mapped_rows = p["mapped_rows"]
+        unmatched = p["unmatched"]
+
+        rows.append([f"=== Report #{p['index']}: Date {date_str} (Block #{blk_num} | Sheet: {ext.get('sourceSheet', '')}) ==="])
+
+        cross_dups = ext.get("crossDayDuplicates", [])
+        if cross_dups:
+            rows.append(["Cross-Day Duplicates (Today DEFAULT Kept, Prior CURRENT Discarded)"])
+            rows.append([
+                "POS Terminal",
+                "Selected TRUE Amount (DEFAULT)",
+                "Today Submission ID",
+                "Discarded Amount (Prior CURRENT)",
+                "Prior Submission ID",
+            ])
+            for d in cross_dups:
+                rows.append([
+                    d["pos"],
+                    d["defaultAmount"],
+                    d.get("defaultSubmissionId", "-"),
+                    d["currentAmount"],
+                    d.get("currentSubmissionId", "-"),
+                ])
+
+        fillins = ext.get("fillinTerminals", [])
+        if fillins:
+            rows.append(["Prior Day CURRENT Fill-ins Adopted"])
+            rows.append(["POS Terminal", "Adopted Amount", "Timestamp", "Submission ID", "Station"])
+            for f in fillins:
+                rows.append([
+                    f["pos"],
+                    f["amount"],
+                    f.get("timestamp", "-"),
+                    f.get("submissionId", "-"),
+                    f.get("station", "-"),
+                ])
+
+        rows.append(["Mapped Row", "Workbook Terminal", "Normalized Terminal", "EOD Amount"])
+        for r in mapped_rows:
+            rows.append([r["row"], r["workbookPos"], r["pos"], r["amount"]])
+
+        if unmatched:
+            rows.append(["Unmatched Source Terminals", ", ".join(unmatched)])
+
+        rows.append([])
+
+    for row_idx, row_values in enumerate(rows, start=1):
+        for col_idx, val in enumerate(row_values, start=1):
+            ws.cell(row_idx, col_idx).value = val
+
+    header_font = Font(bold=True, color="FFFFFF")
+    for cell in ws[1]:
+        cell.font = header_font
+        cell.fill = PatternFill(fill_type="solid", fgColor="1F4E78")
+    for cell in ws[7]:
         cell.font = header_font
         cell.fill = PatternFill(fill_type="solid", fgColor="5B9BD5")
 
