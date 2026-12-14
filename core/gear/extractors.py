@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal
 import re
 from typing import Any, NamedTuple
 
 from openpyxl.worksheet.worksheet import Worksheet
 
+from core.sales.extractors import _eval_cell_float, extract_date_from_sheet
 from .utils import is_blank, normalize_header, normalize_tank_name, parse_number
 
 
@@ -36,12 +38,49 @@ class MeterTotal(NamedTuple):
     column: int
 
 
-def extract_tank_data(sheet: Worksheet) -> dict[str, TankValues]:
+def extract_station_sheet_date(
+    sheet: Worksheet,
+    filename: str | None = None,
+    expected_month: int | None = None,
+) -> date | None:
+    """Extracts the calendar date from a station daily worksheet, fixing inverted day/month."""
+    return extract_date_from_sheet(
+        sheet=sheet,
+        filename=filename,
+        expected_month=expected_month,
+    )
+
+
+def _cell_decimal_with_fallback(
+    data_sheet: Worksheet,
+    row: int,
+    col: int,
+    formula_sheet: Worksheet | None = None,
+) -> Decimal | None:
+    val = data_sheet.cell(row, col).value
+    num = parse_number(val)
+    if num is not None:
+        return num
+    if formula_sheet is not None:
+        f_val = formula_sheet.cell(row, col).value
+        if isinstance(f_val, str) and f_val.strip().startswith("="):
+            evaluated = _eval_cell_float(formula_sheet, row, col, data_sheet, set())
+            return Decimal(str(round(evaluated, 6)))
+        return parse_number(f_val)
+    return None
+
+
+def extract_tank_data(
+    sheet: Worksheet,
+    formula_sheet: Worksheet | None = None,
+) -> dict[str, TankValues]:
     """Extracts dipping sales, actual gear, and expected gear per tank."""
     header_row, columns = _find_tank_header(sheet)
+    if header_row is None and formula_sheet is not None:
+        header_row, columns = _find_tank_header(formula_sheet)
     if header_row is None:
         return {}
-    return _extract_tank_table(sheet, header_row, columns)
+    return _extract_tank_table(sheet, header_row, columns, formula_sheet=formula_sheet)
 
 
 def _find_tank_header(sheet: Worksheet) -> tuple[int | None, dict[str, int]]:
@@ -67,12 +106,19 @@ def _find_tank_headers(sheet: Worksheet) -> list[tuple[int, dict[str, int]]]:
     return headers
 
 
-def _extract_tank_table(sheet: Worksheet, header_row: int, columns: dict[str, int]) -> dict[str, TankValues]:
+def _extract_tank_table(
+    sheet: Worksheet,
+    header_row: int,
+    columns: dict[str, int],
+    formula_sheet: Worksheet | None = None,
+) -> dict[str, TankValues]:
     tanks: dict[str, TankValues] = {}
     blank_run = 0
     max_r = sheet.max_row or (header_row + 50)
     for row_idx in range(header_row + 1, max_r + 1):
         tank_raw = sheet.cell(row_idx, columns["TANK"]).value
+        if tank_raw is None and formula_sheet is not None:
+            tank_raw = formula_sheet.cell(row_idx, columns["TANK"]).value
         if isinstance(tank_raw, str) and "TOTAL" in tank_raw.upper():
             continue
         tank = normalize_tank_name(tank_raw)
@@ -84,10 +130,15 @@ def _extract_tank_table(sheet: Worksheet, header_row: int, columns: dict[str, in
         blank_run = 0
         if not (tank.startswith("PMS") or tank.startswith("AGO")):
             continue
-        dipping_sales = parse_number(sheet.cell(row_idx, columns["SALES"]).value)
-        actual_gear = parse_number(sheet.cell(row_idx, columns["ACTUAL GEAR"]).value)
-        expected_gear = parse_number(sheet.cell(row_idx, columns["EXPCTD GEAR"]).value)
-        joined_or_empty = all(is_blank(sheet.cell(row_idx, columns[key]).value) for key in ("SALES", "ACTUAL GEAR", "EXPCTD GEAR"))
+        dipping_sales = _cell_decimal_with_fallback(sheet, row_idx, columns["SALES"], formula_sheet)
+        actual_gear = _cell_decimal_with_fallback(sheet, row_idx, columns["ACTUAL GEAR"], formula_sheet)
+        expected_gear = _cell_decimal_with_fallback(sheet, row_idx, columns["EXPCTD GEAR"], formula_sheet)
+        check_sheet = formula_sheet if formula_sheet is not None else sheet
+        joined_or_empty = all(
+            is_blank(sheet.cell(row_idx, columns[key]).value)
+            and is_blank(check_sheet.cell(row_idx, columns[key]).value)
+            for key in ("SALES", "ACTUAL GEAR", "EXPCTD GEAR")
+        )
         tanks[tank] = TankValues(tank, dipping_sales, actual_gear, expected_gear, joined_or_empty)
     return tanks
 
@@ -110,34 +161,48 @@ def _first_dipping_header_col(values: list[Any]) -> int | None:
     return None
 
 
-def extract_meter_sales(sheet: Worksheet, tank_rows: dict[str, TankValues] | None = None) -> dict[str, Decimal]:
+def extract_meter_sales(
+    sheet: Worksheet,
+    tank_rows: dict[str, TankValues] | None = None,
+    formula_sheet: Worksheet | None = None,
+) -> dict[str, Decimal]:
     """Extracts meter sales per tank by finding TOTAL PMS / TOTAL AGO cells."""
     entries: list[MeterTotal] = []
     max_r = sheet.max_row or 100
     for row in sheet.iter_rows(min_row=1, max_row=max_r):
         for cell in row:
             value = cell.value
+            if value is None and formula_sheet is not None:
+                value = formula_sheet.cell(cell.row, cell.column).value
             if not isinstance(value, str) or not TOTAL_PATTERN.search(value):
                 continue
             tank = normalize_tank_name(value)
             if tank is None:
                 continue
-            number = parse_number(sheet.cell(cell.row, cell.column + 1).value)
+            number = _cell_decimal_with_fallback(sheet, cell.row, cell.column + 1, formula_sheet)
             if number is None:
-                number = _first_number_below_value_cell(sheet, cell.row + 1, cell.column, cell.column + 1)
+                number = _first_number_below_value_cell(
+                    sheet, cell.row + 1, cell.column, cell.column + 1, formula_sheet
+                )
             if number is not None:
                 _append_meter_total(entries, MeterTotal(tank, number, cell.row, cell.column))
     return _map_meter_totals(entries, tank_rows or {})
 
 
-def _first_number_below_value_cell(sheet: Worksheet, start_row: int, label_col: int, value_col: int) -> Decimal | None:
+def _first_number_below_value_cell(
+    sheet: Worksheet,
+    start_row: int,
+    label_col: int,
+    value_col: int,
+    formula_sheet: Worksheet | None = None,
+) -> Decimal | None:
     max_r = sheet.max_row or (start_row + 5)
     for row in range(start_row, min(max_r, start_row + 3) + 1):
         label_value = sheet.cell(row, label_col).value
         value = sheet.cell(row, value_col).value
         if _looks_like_new_total_or_tank(label_value) or _looks_like_new_total_or_tank(value):
             break
-        number = parse_number(sheet.cell(row, value_col).value)
+        number = _cell_decimal_with_fallback(sheet, row, value_col, formula_sheet)
         if number is not None:
             return number
     return None

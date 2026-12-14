@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
 
 
 class ConfigError(ValueError):
@@ -15,9 +14,13 @@ class SalesConfig:
     pms_sheet_name: str = "PMS"
     ago_sheet_name: str = "AGO"
     lpg_sheet_name: str = "LPG"
+    cng_sheet_name: str = "CNG"
     pms_header_row: int = 2
     ago_header_row: int = 2
     lpg_header_row: int = 3
+    cng_header_row: int = 2
+    auto_detect_layout: bool = True
+    auto_repair_formulas: bool = True
     sync_mode: str = "all"  # "all" (all sheets in file), "latest" (last sheet), "specific_date"
     source_sheet_index: int = -1
     target_date: date | None = None
@@ -30,11 +33,14 @@ class SalesConfig:
             raise ConfigError("AGO sheet name cannot be empty.")
         if not self.lpg_sheet_name.strip():
             raise ConfigError("LPG sheet name cannot be empty.")
+        if not self.cng_sheet_name.strip():
+            raise ConfigError("CNG sheet name cannot be empty.")
 
         for row, name in [
             (self.pms_header_row, "PMS header row"),
             (self.ago_header_row, "AGO header row"),
             (self.lpg_header_row, "LPG header row"),
+            (self.cng_header_row, "CNG header row"),
         ]:
             if row < 1:
                 raise ConfigError(f"{name} must be >= 1 (got {row}).")
